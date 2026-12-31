@@ -50,7 +50,8 @@ const gap = computed(() => Math.round(mainRowHeight.value * 0.25));
 const coverSize = computed(() => Math.round(mainRowHeight.value * 0.65));
 const coverRadius = computed(() => Math.max(6, Math.round(coverSize.value * 0.35)));
 const fontSize = computed(() => Math.max(13, Math.round(mainRowHeight.value * 0.5)));
-const snapRadius = computed(() => Math.round(mainRowHeight.value * 0.6));
+const snapEarRadius = computed(() => Math.round(mainRowHeight.value * 0.3));
+const snapRadius = computed(() => snapEarRadius.value);
 const shapeBottomRadius = computed(() => Math.max(14, Math.round(coverRadius.value * 2)));
 
 /* 副行尺寸 */
@@ -70,6 +71,127 @@ const viewportHeight = ref(Math.max(NOTCH_HEIGHT, window.innerHeight || NOTCH_HE
 const animatedShapeWidth = ref(viewportWidth.value);
 let smoothShapeWidth = viewportWidth.value;
 const notchFusionEnabled = computed(() => isMac && config.notchFusion && mode.value === "snapped");
+
+/* 贴顶 / 脱离连续形变（单参数 t ∈ [0, 1] 同步驱动上下圆角） */
+const MORPH_K = 0.55228475; // 4 * (sqrt(2) - 1) / 3
+const MORPH_DURATION_MS = 360;
+const contentRef = ref<HTMLDivElement | null>(null);
+const bgSvgRef = ref<SVGSVGElement | null>(null);
+const bgPathRef = ref<SVGPathElement | null>(null);
+let morphValue = mode.value === "snapped" ? 1 : 0;
+let morphFrom = morphValue;
+let morphTarget = morphValue;
+let morphStartTime = 0;
+let morphDuration = MORPH_DURATION_MS;
+let morphRafId = 0;
+let modeInitialized = false;
+let contentResizeObserver: ResizeObserver | null = null;
+
+const cubicBezierY = (t: number, x1: number, y1: number, x2: number, y2: number): number => {
+  if (t <= 0) return 0;
+  if (t >= 1) return 1;
+  const cx = 3 * x1;
+  const bx = 3 * (x2 - x1) - cx;
+  const ax = 1 - cx - bx;
+  const cy = 3 * y1;
+  const by = 3 * (y2 - y1) - cy;
+  const ay = 1 - cy - by;
+  const sampleX = (u: number) => ((ax * u + bx) * u + cx) * u;
+  const sampleY = (u: number) => ((ay * u + by) * u + cy) * u;
+  const sampleDX = (u: number) => (3 * ax * u + 2 * bx) * u + cx;
+  let u = t;
+  for (let i = 0; i < 6; i++) {
+    const err = sampleX(u) - t;
+    if (Math.abs(err) < 1e-5) break;
+    const d = sampleDX(u);
+    if (Math.abs(d) < 1e-6) break;
+    u -= err / d;
+  }
+  u = Math.max(0, Math.min(1, u));
+  return sampleY(u);
+};
+
+const morphEase = (t: number): number => cubicBezierY(t, 0.22, 1, 0.36, 1);
+
+const buildIslandMorphPath = (w: number, h: number, dockRadius: number, t: number): string => {
+  if (w <= 0 || h <= 0) return "";
+  const r0 = Math.min(h / 2, w / 2);
+  const r1 = Math.min(dockRadius, r0);
+  const r = r0 + (r1 - r0) * t;
+  // 上圆角：顶边切点从 +r0 单调外展至 -r1（t=1 时与下圆角等半径反向）
+  const topX = r0 + (-r1 - r0) * t;
+  const topC1X = r0 * (1 - MORPH_K) + (-r1 * (1 - MORPH_K) - r0 * (1 - MORPH_K)) * t;
+  const topC2Y = r * (1 - MORPH_K);
+  // 下圆角：半径从 r0 同步收缩至 r1
+  const botStartY = h - r;
+  const botC1Y = h - r * (1 - MORPH_K);
+  const botC2X = r * (1 - MORPH_K);
+
+  return [
+    `M ${topX} 0`,
+    `L ${w - topX} 0`,
+    `C ${w - topC1X} 0 ${w} ${topC2Y} ${w} ${r}`,
+    `L ${w} ${botStartY}`,
+    `C ${w} ${botC1Y} ${w - botC2X} ${h} ${w - r} ${h}`,
+    `L ${r} ${h}`,
+    `C ${botC2X} ${h} 0 ${botC1Y} 0 ${botStartY}`,
+    `L 0 ${r}`,
+    `C 0 ${topC2Y} ${topC1X} 0 ${topX} 0`,
+    "Z",
+  ].join(" ");
+};
+
+const renderIslandShape = (): void => {
+  if (notchFusionEnabled.value) return;
+  const contentEl = contentRef.value;
+  const svgEl = bgSvgRef.value;
+  const pathEl = bgPathRef.value;
+  if (!contentEl || !svgEl || !pathEl) return;
+  const rect = contentEl.getBoundingClientRect();
+  const w = rect.width;
+  const h = rect.height;
+  if (w <= 0 || h <= 0) return;
+  const ear = snapEarRadius.value;
+  svgEl.setAttribute("viewBox", `${-ear} 0 ${w + ear * 2} ${h}`);
+  pathEl.setAttribute("d", buildIslandMorphPath(w, h, ear, morphValue));
+};
+
+const stepMorph = (now: number): void => {
+  const elapsed = now - morphStartTime;
+  const raw = morphDuration <= 0 ? 1 : Math.min(1, Math.max(0, elapsed / morphDuration));
+  const eased = morphEase(raw);
+  morphValue = morphFrom + (morphTarget - morphFrom) * eased;
+  renderIslandShape();
+  if (raw < 1) {
+    morphRafId = requestAnimationFrame(stepMorph);
+  } else {
+    morphValue = morphTarget;
+    morphRafId = 0;
+    renderIslandShape();
+  }
+};
+
+const animateMorphTo = (target: number, immediate = false): void => {
+  if (morphRafId !== 0) {
+    cancelAnimationFrame(morphRafId);
+    morphRafId = 0;
+  }
+  morphTarget = target;
+  if (immediate || Math.abs(morphValue - target) < 1e-4) {
+    morphValue = target;
+    morphFrom = target;
+    renderIslandShape();
+    return;
+  }
+  morphFrom = morphValue;
+  morphDuration = Math.max(1, MORPH_DURATION_MS * Math.abs(target - morphFrom));
+  morphStartTime = performance.now();
+  morphRafId = requestAnimationFrame(stepMorph);
+};
+
+watch(mode, (next) => {
+  animateMorphTo(next === "snapped" ? 1 : 0, !modeInitialized);
+});
 
 /* 文本测量：优先使用 config.fontFamily，确保与渲染一致 */
 const measureCtx = document.createElement("canvas").getContext("2d")!;
@@ -163,7 +285,9 @@ const getRendererWindowLimit = (): number =>
   );
 
 const fixedContentWidth = computed(() => padX.value * 2 + coverSize.value + gap.value);
-const shapeExtraWidth = computed(() => (notchFusionEnabled.value ? SHAPE_SIDE_OVERHANG * 2 : 0));
+const shapeExtraWidth = computed(() =>
+  notchFusionEnabled.value ? SHAPE_SIDE_OVERHANG * 2 : snapEarRadius.value * 2,
+);
 
 const maxLyricSlotWidth = computed(() => {
   const windowLimit = getRendererWindowLimit();
@@ -486,6 +610,7 @@ const rootStyle = computed(() => ({
   "--di-shape-width": `${shapeWidth.value}px`,
   "--di-fusion-content-width": `${Math.max(1, shapeWidth.value - SHAPE_SIDE_OVERHANG * 2)}px`,
   "--di-snap-radius": `${snapRadius.value}px`,
+  "--di-ear-radius": `${snapEarRadius.value}px`,
   "--di-lyric-scale": lyricScale.value,
   fontFamily: config.fontFamily || undefined,
   "-webkit-app-region": config.useCSSDrag ? "drag" : "no-drag",
@@ -514,6 +639,14 @@ let unsubMode: (() => void) | null = null;
 let unsubCursor: (() => void) | null = null;
 let pendingWindowShrinkTimer: number | null = null;
 
+watch(
+  [snapEarRadius, contentHeight, notchFusionEnabled],
+  () => {
+    renderIslandShape();
+  },
+  { flush: "post" },
+);
+
 /* 窗口高度变化 */
 watch(
   windowHeight,
@@ -527,6 +660,11 @@ watch(
 onMounted(async () => {
   syncViewportSize();
   window.addEventListener("resize", syncViewportSize);
+  if (typeof ResizeObserver !== "undefined" && contentRef.value) {
+    contentResizeObserver = new ResizeObserver(renderIslandShape);
+    contentResizeObserver.observe(contentRef.value);
+  }
+  renderIslandShape();
   // 初始窗口宽度匹配 fallback 文本宽度，避免启动时窗口偏心
   resizeWindow(rawLyricWidth.value);
   // 确保初始 width 被浏览器 paint
@@ -543,8 +681,11 @@ onMounted(async () => {
     ]);
     Object.assign(config, saved);
     mode.value = currentMode;
+    animateMorphTo(currentMode === "snapped" ? 1 : 0, true);
   } catch (error) {
     console.error("[dynamic-island] load state failed", error);
+  } finally {
+    modeInitialized = true;
   }
   unsubConfig = window.api.dynamicIsland.onConfigChange((next) =>
     Object.assign(config, next as DynamicIslandSettings),
@@ -560,6 +701,14 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener("resize", syncViewportSize);
+  if (contentResizeObserver) {
+    contentResizeObserver.disconnect();
+    contentResizeObserver = null;
+  }
+  if (morphRafId !== 0) {
+    cancelAnimationFrame(morphRafId);
+    morphRafId = 0;
+  }
   if (pendingWindowShrinkTimer !== null) {
     window.clearTimeout(pendingWindowShrinkTimer);
     pendingWindowShrinkTimer = null;
@@ -596,7 +745,16 @@ onBeforeUnmount(() => {
     >
       <path :d="notchPath" fill="var(--di-bg)" />
     </svg>
-    <div class="content">
+    <div ref="contentRef" class="content">
+      <svg
+        v-if="!notchFusionEnabled"
+        ref="bgSvgRef"
+        class="island-bg"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        <path ref="bgPathRef" fill="var(--di-bg)" />
+      </svg>
       <div class="cover">
         <img
           :src="track?.cover || DEFAULT_COVER"
@@ -653,9 +811,7 @@ onBeforeUnmount(() => {
   box-sizing: border-box;
   cursor: move;
   color: var(--di-played);
-  transition:
-    border-radius 0.3s cubic-bezier(0.22, 0.61, 0.36, 1),
-    opacity 0.2s ease-out;
+  transition: opacity 0.2s ease-out;
 }
 /* opacity 不影响穿透判定，鼠标离开物理区域后自然恢复 */
 .root.is-hidden {
@@ -665,36 +821,31 @@ onBeforeUnmount(() => {
   width: 100%;
 }
 .root:not(.is-notch-fusion) {
-  width: fit-content;
-  background: var(--di-bg);
-}
-.root.is-snapped {
-  border-radius: 0 0 var(--di-snap-radius) var(--di-snap-radius);
-}
-.root.is-snapped.is-notch-fusion {
-  background: transparent;
-  border-radius: 0;
-}
-.root.is-floating {
-  background: var(--di-bg);
-  border-radius: 999px;
-}
-.root.is-smooth:not(.is-notch-fusion) {
   display: flex;
   justify-content: center;
   width: 100%;
   background: transparent;
 }
-.root.is-smooth:not(.is-notch-fusion) .content {
+.root:not(.is-notch-fusion) .content {
   flex: 0 0 auto;
   width: fit-content;
-  background: var(--di-bg);
+  max-width: calc(100% - var(--di-ear-radius) * 2);
+  background: transparent;
+  overflow: visible;
 }
-.root.is-smooth.is-snapped:not(.is-notch-fusion) .content {
-  border-radius: 0 0 var(--di-snap-radius) var(--di-snap-radius);
+.root.is-snapped.is-notch-fusion {
+  background: transparent;
+  border-radius: 0;
 }
-.root.is-smooth.is-floating:not(.is-notch-fusion) .content {
-  border-radius: 999px;
+.island-bg {
+  position: absolute;
+  top: 0;
+  left: calc(var(--di-ear-radius) * -1);
+  width: calc(100% + var(--di-ear-radius) * 2);
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 0;
 }
 .notch-shape {
   position: absolute;
@@ -739,6 +890,8 @@ onBeforeUnmount(() => {
   transition-timing-function: cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 .cover {
+  position: relative;
+  z-index: 1;
   flex: 0 0 auto;
   width: var(--di-cover);
   height: var(--di-cover);
@@ -754,6 +907,8 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 .lyric {
+  position: relative;
+  z-index: 1;
   flex: 0 1 auto;
   min-width: 0;
   display: flex;
